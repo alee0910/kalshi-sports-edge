@@ -39,3 +39,6 @@ dist/
 
 # Dashboard build (generated from templates)
 dashboard/build/
+
+# Stat-arb scanner outputs
+data/statarb/
