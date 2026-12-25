@@ -64,7 +64,8 @@ class Violation:
 # ---------------------------------------------------------------------------
 # 1. mutually exclusive events
 # ---------------------------------------------------------------------------
-def check_mutually_exclusive(markets: Iterable[Market], min_legs: int = 2) -> list[Violation]:
+def check_mutually_exclusive(markets: Iterable[Market], min_legs: int = 2,
+                             min_exhaustive: float = 0.85) -> list[Violation]:
     by_ev: dict[str, list[Market]] = defaultdict(list)
     for m in markets:
         if m.mutually_exclusive:
@@ -90,8 +91,10 @@ def check_mutually_exclusive(markets: Iterable[Market], min_legs: int = 2) -> li
                 f"BUY NO on all {len(ms)} outcomes of '{ms[0].event_title}' "
                 f"(sum of YES bids = {sum_bid:.2f})",
                 ",".join(m.ticker for m in ms), close_time=close))
-        # Buy YES everywhere: only riskless if exhaustive.
-        if sum_ask < 1.0 and all(m.yes_ask > 0 for m in ms):
+        # Buy YES everywhere: only riskless if exhaustive. Skip events the market
+        # itself prices as non-exhaustive (bids summing far below $1 means an
+        # unlisted outcome is likely, e.g. "who acquires X" with 6 names).
+        if sum_ask < 1.0 and sum_bid >= min_exhaustive and all(m.yes_ask > 0 for m in ms):
             fees = sum(taker_fee(a) for a in asks)
             cap = min(m.yes_ask_size for m in ms)
             out.append(Violation(

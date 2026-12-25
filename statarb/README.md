@@ -1,6 +1,9 @@
 # statarb: cross-market lag scanner for Kalshi
 
-Searches **every open Kalshi market except the Companies category** for
+**Start with [FINDINGS.md](FINDINGS.md)**: results of the first live run,
+and what they imply for a strategy.
+
+Searches **every open Kalshi market except company markets** for
 related markets that are mispriced against each other, as groundwork for a stat-arb
 strategy. Read-only: it uses only public market-data endpoints and never
 places orders. No API key needed.
@@ -10,9 +13,15 @@ pip install -r requirements-scanner.txt   # requests, numpy, pandas
 python -m statarb.scan all                 # full scan, ~10-20 min (rate limits)
 python -m statarb.scan arb                 # just the logical-arb check (~1 min)
 python -m statarb.scan shocks --days 10    # game result -> futures lag study
+python -m statarb.scan shocks --minute     # + minute-bar speed & in-game lag
 python -m statarb.scan screen --days 14 --markets 1500
 python -m statarb.scan pair KXNBAGAME-26DEC29MIADAL-MIA KXNBA-27-MIA --period 1 --days 2
 ```
+
+"Company markets" means the event's category **or** its series' category
+list or tags include `Companies`. Kalshi files CEO-succession, M&A and
+earnings-call markets under Financials and Mentions, so filtering on the
+event category alone would leak about 9,500 of them.
 
 Outputs land in `data/statarb/<timestamp>/` (copied to `data/statarb/latest/`):
 `report.md` plus one CSV per engine. Raw API pages are cached in
@@ -58,6 +67,16 @@ It then pools by family (e.g. `KXNBAGAME -> KXNBA`) and regresses on the shock:
 - `lag_share = beta_h / (beta0 + beta_h)`: the fraction of the full repricing
   that happens late.
 
+**Tradability:** `shock_trades.csv` buys at the ask on the first hourly mark
+after the game and sells at the bid N hours later, with taker fees both
+ways. The direction is fit on the earlier half of games and scored on the
+later half; t-stats are clustered by game.
+
+**`--minute`:** minute bars around each game's end give the speed of
+adjustment (the share of the move done at the whistle and 5 minutes later),
+plus an in-game distributed-lag regression of the futures on the live game
+market.
+
 **Live signals:** for games settled in the last `--live-hours`, it prices each
 linked market at its family's total expected response and compares that fair
 price with the current bid and ask, net of fees.
@@ -69,7 +88,12 @@ per lag. A pair is kept only if it:
 - clears a threshold that grows with the number of tests (~5-6 sigma at
   N=1500),
 - has the same sign in **both halves** of the sample,
+- keeps at least half its size after its 5 largest joint moves are dropped,
 - is stronger in the leader-to-follower direction than in reverse.
+
+Without the leave-top-5-out test, the first run printed 484 "significant"
+pairs that were coincident jumps: sparse markets, and NFL markets that all
+reprice at Sunday kickoff times.
 
 This catches links entity matching can't see, such as macro releases vs Fed
 markets, or BTC range markets vs BTC above/below markets.

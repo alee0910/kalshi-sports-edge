@@ -80,6 +80,40 @@ def mid_panel(candles: dict[str, list[dict]], start_ts: int, end_ts: int,
     return pd.DataFrame(cols, index=idx)
 
 
+def quote_panels(candles: dict[str, list[dict]], start_ts: int, end_ts: int,
+                 period_minutes: int = 60) -> dict[str, pd.DataFrame]:
+    """{'bid', 'ask', 'mid'} panels of closing quotes, forward-filled.
+
+    An empty side is recorded as bid 0 / ask 1, which is what you would
+    actually trade against: no exit through a missing bid.
+    """
+    step = period_minutes * 60
+    first = (int(start_ts) // step + 1) * step
+    idx = pd.to_datetime(np.arange(first, int(end_ts) + 1, step), unit="s", utc=True)
+    out = {"bid": {}, "ask": {}, "mid": {}}
+    for t, cs in candles.items():
+        b, a, m = {}, {}, {}
+        for c in cs:
+            ts = c.get("end_period_ts")
+            if ts is None:
+                continue
+            k = pd.Timestamp(int(ts), unit="s", tz="UTC")
+            bid = dollars(c.get("yes_bid") or {}, "close")
+            ask = dollars(c.get("yes_ask") or {}, "close")
+            if bid is not None:
+                b[k] = bid
+            if ask is not None:
+                a[k] = ask if ask > 0 else 1.0
+            mid = candle_mid(c)
+            if mid is not None:
+                m[k] = mid
+        for name, pts in (("bid", b), ("ask", a), ("mid", m)):
+            if pts:
+                ser = pd.Series(pts).sort_index()
+                out[name][t] = ser.reindex(ser.index.union(idx)).ffill().reindex(idx)
+    return {k: pd.DataFrame(v, index=idx) for k, v in out.items()}
+
+
 def logit(p, eps: float = 0.01):
     p = np.clip(np.asarray(p, dtype=float), eps, 1 - eps)
     return np.log(p / (1 - p))

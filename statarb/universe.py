@@ -104,23 +104,37 @@ def load_universe(client: PublicClient,
                   cache_ttl: float = 900) -> list[Market]:
     """Fetch every open market, minus excluded categories.
 
+    A market is excluded if the category appears as its event's category OR
+    in its series' category list or tags. Kalshi files many company markets
+    (CEO succession, M&A, earnings-call mentions) under Financials or
+    Mentions while also tagging the series "Companies"; matching only the
+    event category would leak ~9k of them.
+
     ``cache_ttl`` caches raw pages on disk so re-runs within 15 min are free.
     """
     excl = {c.lower() for c in exclude_categories}
     incl = {c.lower() for c in include_categories} if include_categories else None
+    series_tags: dict[str, tuple] = {}
+    series_labels: dict[str, set] = {}
     try:
-        series_tags = {s["ticker"]: tuple(s.get("tags") or ())
-                       for s in client.series()}
-    except Exception as e:  # noqa: BLE001 - tags are a nice-to-have
+        for s in client.series():
+            series_tags[s["ticker"]] = tuple(s.get("tags") or ())
+            series_labels[s["ticker"]] = {x.lower() for x in
+                                          (s.get("categories") or []) + (s.get("tags") or [])
+                                          + [s.get("category") or ""] if x}
+    except Exception as e:  # noqa: BLE001
+        if excl:
+            # Without series metadata we would silently leak excluded markets.
+            raise RuntimeError(f"could not load series metadata for exclusions: {e}") from e
         log.warning("could not load series tags: %s", e)
-        series_tags = {}
 
     out: list[Market] = []
     n_events = 0
     for ev in client.open_events(cache_ttl=cache_ttl):
         n_events += 1
         cat = (ev.get("category") or "").lower()
-        if cat in excl or (incl is not None and cat not in incl):
+        labels = series_labels.get(ev.get("series_ticker", ""), set()) | {cat}
+        if labels & excl or (incl is not None and cat not in incl):
             continue
         tags = series_tags.get(ev.get("series_ticker", ""), ())
         for m in ev.get("markets", []) or []:

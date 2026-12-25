@@ -13,8 +13,10 @@ Method
 2. For lags k = 0..K: C_k = corr(dx_i(t), dx_j(t+k)) for every (i, j) at
    once via one matrix product per lag.
 3. A pair qualifies if its best lagged correlation (k >= 1) clears a
-   z-threshold sized for the number of tests, AND holds with the same sign
-   in each half of the sample (cheap protection against data-mined noise).
+   z-threshold sized for the number of tests, holds with the same sign in
+   each half of the sample, keeps at least half its size after dropping
+   its 5 largest joint moves (kills "three coincident jumps" artefacts), and
+   is stronger than the reverse direction.
 
 Hourly bars cannot see lags shorter than an hour. Use the screen to find
 *which* pairs to watch, then measure the real lag on minute bars
@@ -77,7 +79,8 @@ def lag_corr(X: np.ndarray, k: int) -> np.ndarray:
 
 def screen(panel: pd.DataFrame, markets: dict[str, Market], ix: Optional[EntityIndex] = None,
            max_lag: int = 6, min_moves: int = 15, z_min: Optional[float] = None,
-           include_same_event: bool = False, top: int = 500) -> list[LeadLag]:
+           include_same_event: bool = False, top: int = 500, drop_top: int = 5,
+           robust_frac: float = 0.5) -> list[LeadLag]:
     # Keep markets with enough real moves.
     P = panel.ffill()
     dX = pd.DataFrame(np.diff(logit(P.values), axis=0), columns=P.columns)
@@ -124,6 +127,16 @@ def screen(panel: pd.DataFrame, markets: dict[str, Market], ix: Optional[EntityI
         # Stability: same sign in both halves, each at least modestly sized.
         if not (np.sign(ca) == np.sign(r) == np.sign(cb)) or min(abs(ca), abs(cb)) < abs(r) / 3:
             continue
+        # Robustness: sparse markets move in a few jumps, and NFL markets all
+        # jump on Sundays at fixed kickoff times, so a handful of coincident
+        # jumps can fake a big lagged correlation. Drop the `drop_top` largest
+        # contributions and require most of the correlation to survive.
+        prod = X[:-k, i] * X[k:, j]
+        if drop_top:
+            trimmed = np.delete(prod, np.argsort(-np.abs(prod))[:drop_top])
+            r_trim = float(trimmed.sum() / (T - k))
+            if np.sign(r_trim) != np.sign(r) or abs(r_trim) < robust_frac * abs(r):
+                continue
         rev = float(np.abs(L[:, j, i]).max())
         # A real lead: i->j lag stronger than j->i at any lag.
         if rev >= abs(r):

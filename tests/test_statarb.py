@@ -123,3 +123,88 @@ def test_screen_finds_planted_two_hour_lag():
     top = res[0]
     assert (top.leader, top.follower, top.lag_h) == ("LEAD", "FOLLOW", 2)
     assert not any(r.leader.startswith("N") and r.follower.startswith("N") for r in res)
+
+
+# ---------------------------------------------------------------------------
+# shock-study helpers
+# ---------------------------------------------------------------------------
+from statarb.shocks import Obs, _trade_pnl, ingame_lag  # noqa: E402
+
+
+def _obs(**kw):
+    base = dict(leader="KXNBAGAME-26DEC01AAABBB-AAA", leader_series="KXNBAGAME",
+                follower="KXNBAWINS-27AAA-40", follower_series="KXNBAWINS",
+                follower_label="x", entity="NBA:aaa", t_close="2026-12-01T05:00:00+00:00",
+                outcome=1, pre_mid=.5, shock=.5, f_pre=.40, f_close=.45, r0=.2,
+                drift={6: .1}, f_now=.47, t_after="2026-12-01T05:00:00+00:00",
+                entry_bid=.44, entry_ask=.46, exits={6: (.49, .51)})
+    base.update(kw)
+    return Obs(**base)
+
+
+def test_trade_pnl_crosses_spread_and_pays_fees():
+    o = _obs()
+    long_ = _trade_pnl(o, +1, 6)          # buy @ .46, sell @ .49
+    # a 3c gross gain is eaten by ~3.5c of round-trip taker fees near 50c
+    assert abs(long_ - (0.49 - 0.46 - taker_fee(.46) - taker_fee(.49))) < 1e-12
+    assert long_ < 0
+    short = _trade_pnl(o, -1, 6)          # buy NO @ .56, sell NO @ .49
+    assert short < -0.07
+    assert _trade_pnl(_obs(entry_bid=0.0), +1, 6) is None   # no two-sided entry quote
+
+
+class _FakeClient:
+    """Serves 1-minute candles: follower copies the leader 3 minutes late."""
+
+    def __init__(self, end_ts):
+        rng = np.random.default_rng(3)
+        n = 400
+        self.ts = np.arange(end_ts - (n - 1) * 60, end_ts + 1, 60)
+        lead = np.cumsum(rng.normal(scale=.08, size=n))
+        fol = 0.5 * np.r_[np.zeros(3), lead[:-3]]
+        sig = lambda v: 1 / (1 + np.exp(-v))  # noqa: E731
+        self.paths = {"LEAD": sig(lead), "FOL": sig(fol)}
+
+    def candlesticks(self, tickers, start_ts, end_ts, period_minutes, cache_ttl=None):
+        out = {}
+        for t in tickers:
+            p = self.paths["LEAD" if t.startswith("KXNBAGAME") else "FOL"]
+            out[t] = [{"end_period_ts": int(ts),
+                       "yes_bid": {"close_dollars": f"{v - .005:.4f}"},
+                       "yes_ask": {"close_dollars": f"{v + .005:.4f}"}}
+                      for ts, v in zip(self.ts, p) if start_ts <= ts <= end_ts]
+        return out
+
+
+def test_ingame_lag_recovers_planted_three_minute_delay():
+    end = 1_796_000_000 // 60 * 60
+    o = _obs(t_close=pd.Timestamp(end, unit="s", tz="UTC").isoformat())
+    df = ingame_lag(_FakeClient(end), [o], window_h=6, max_lag_min=6)
+    r = df.iloc[0]
+    assert r.half_life_min == 3
+    assert r.lag_share > 0.9 and abs(r.b0) < 0.05
+
+
+def test_company_markets_excluded_via_series_tags():
+    from statarb.universe import load_universe
+
+    class C:
+        def series(self, cache_ttl=None):
+            return [{"ticker": "KXACQ", "category": "Financials",
+                     "categories": ["Financials", "Companies"], "tags": ["M&A"]},
+                    {"ticker": "KXNBA", "category": "Sports", "categories": ["Sports"], "tags": []}]
+
+        def open_events(self, cache_ttl=None):
+            mk_ = lambda t: {"ticker": t, "status": "active", "market_type": "binary"}  # noqa: E731
+            yield {"event_ticker": "KXACQ-1", "series_ticker": "KXACQ", "category": "Financials",
+                   "markets": [mk_("KXACQ-1-A")]}
+            yield {"event_ticker": "KXNBA-27", "series_ticker": "KXNBA", "category": "Sports",
+                   "markets": [mk_("KXNBA-27-BOS")]}
+
+    assert [m.ticker for m in load_universe(C())] == ["KXNBA-27-BOS"]
+    assert len(load_universe(C(), exclude_categories=())) == 2
+
+
+def test_buy_all_yes_skipped_when_market_prices_unlisted_outcome():
+    ms = [mk(f"E-{c}", "S", "E", c, .02, .03, me=True) for c in "ABCDEF"]  # asks sum .18
+    assert not [v for v in check_mutually_exclusive(ms) if "BUY YES" in v.legs]

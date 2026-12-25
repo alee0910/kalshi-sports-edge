@@ -3,6 +3,7 @@
     python -m statarb.scan all                 # everything, writes a report
     python -m statarb.scan arb                 # logical arbitrage on live quotes
     python -m statarb.scan shocks --days 10    # game result -> futures lag study
+    python -m statarb.scan shocks --minute     # ...plus minute-bar speed / in-game lag
     python -m statarb.scan screen --days 14    # statistical lead-lag, all markets
     python -m statarb.scan pair KXNBAGAME-... KXNBA-27-BOS --period 1 --days 2
 
@@ -28,7 +29,8 @@ from .constraints import scan_constraints
 from .entities import EntityIndex
 from .history import fetch_candles, logit, mid_panel
 from .screen import screen
-from .shocks import build_observations, family_table, live_signals, obs_frame
+from .shocks import (build_observations, family_table, ingame_lag, live_signals, obs_frame,
+                     speed_of_adjustment, speed_summary, trade_table)
 from .universe import DEFAULT_EXCLUDE, liquid, load_universe
 
 log = logging.getLogger("statarb")
@@ -82,12 +84,15 @@ def run_arb(universe, ix, out: Path) -> tuple[pd.DataFrame, str]:
 
 
 def run_shocks(client, universe, ix, out: Path, days: float, pre_hours: float,
-               live_hours: float) -> tuple[pd.DataFrame, str]:
+               live_hours: float, minute: bool = False,
+               minute_families: int = 9) -> tuple[pd.DataFrame, str]:
     obs = build_observations(client, universe, ix, lookback_days=days, pre_hours=pre_hours)
     odf = obs_frame(obs)
     _save(odf, out / "shock_observations.csv")
     fam = family_table(obs)
     _save(fam, out / "shock_families.csv")
+    trades = trade_table(obs)
+    _save(trades, out / "shock_trades.csv")
     sig = live_signals(obs, fam, universe, live_hours=live_hours)
     sdf = pd.DataFrame([s.to_dict() for s in sig])
     _save(sdf, out / "shock_live_signals.csv")
@@ -103,16 +108,44 @@ def run_shocks(client, universe, ix, out: Path, days: float, pre_hours: float,
                      "lag_share", "verdict"], 30),
           "\nt-stats treat every (game, follower) pair as independent; followers of one "
           "game share its shock, so discount by `n_games`.\n",
+          "\n### Is it tradable? Enter at the first hourly mark after the game, exit N hours later\n",
+          "Crosses the spread both ways and pays taker fees. `pnl_cents` signs the trade with "
+          "the family direction fit on all games (optimistic); `oos_*` fits the direction on the "
+          "earlier half of games and scores only the later half. t-stats are clustered by game. "
+          "**Trust `oos_pnl_cents` / `oos_t`.**\n",
+          _fmt(trades, ["leader_series", "follower_series", "hold_h", "n_games", "n_trades",
+                        "pnl_cents", "t_games", "oos_games", "oos_pnl_cents", "oos_t",
+                        "direction"], 30),
           f"\n### Live: games settled in the last {live_hours:g}h, priced off lagging families\n",
           _fmt(sdf, ["side", "follower_label", "entity", "hours_since", "shock", "f_pre",
                      "f_now", "fair", "entry", "net_edge", "family_t"], 25)]
+    if minute and len(fam):
+        # Minute bars for the best-populated families: how fast is the repricing?
+        top = fam.sort_values("n_games", ascending=False).head(minute_families)
+        fams = list(zip(top.leader_series, top.follower_series))
+        spd = speed_summary(speed_of_adjustment(client, obs, fams))
+        _save(spd, out / "shock_speed_minutes.csv")
+        ing = ingame_lag(client, obs, fams)
+        _save(ing, out / "shock_ingame_lag.csv")
+        md += ["\n### Speed of adjustment (1-minute bars)\n",
+               "Average follower move in cents, signed toward the shock, relative to the pre-game "
+               "price, at N minutes after settlement. `done_by_5m` = share of the 3-hour move "
+               "already done 5 minutes after the game ends.\n",
+               _fmt(spd, ["leader_series", "follower_series", "n_games", "move_0m_c", "move_5m_c",
+                          "move_30m_c", "move_180m_c", "spread_0m_c", "done_by_0m", "done_by_5m"], 20),
+               "\n### In-game lead-lag (1-minute bars, distributed-lag regression)\n",
+               "Follower change on the live game market's change at lags 0..10 min. A large, "
+               "significant `b_late` / `lag_share` would mean the futures trail the game in real "
+               "time.\n",
+               _fmt(ing, ["leader_series", "follower_series", "n_games", "follower_moves", "b0",
+                          "t_b0", "b_late", "t_late", "lag_share", "half_life_min"], 20)]
     return fam, "\n".join(md)
 
 
 def run_screen(client, universe, ix, out: Path, days: float, n_markets: int,
                max_lag: int, include_same_event: bool) -> tuple[pd.DataFrame, str]:
     L = sorted(liquid(universe), key=lambda m: -(m.volume_24h + m.open_interest / 20))[:n_markets]
-    now = int(time.time())
+    now = int(time.time()) // 3600 * 3600     # hour-aligned for cache hits
     start = now - int(days * 86400)
     panel = mid_panel(fetch_candles(client, [m.ticker for m in L], start, now, 60,
                                     cache_ttl=1800), start, now, 60)
@@ -165,6 +198,8 @@ def main(argv=None) -> int:
     ap.add_argument("--max-lag", type=int, default=6)
     ap.add_argument("--period", type=int, default=60, choices=[1, 60, 1440])
     ap.add_argument("--include-same-event", action="store_true")
+    ap.add_argument("--minute", action="store_true",
+                    help="shocks: add minute-bar speed and in-game lag studies (more API calls)")
     ap.add_argument("--rate", type=float, default=0.35, help="seconds between API calls")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
@@ -191,7 +226,7 @@ def main(argv=None) -> int:
         sections.append(run_arb(universe, ix, out)[1])
     if a.cmd in ("all", "shocks"):
         sections.append(run_shocks(client, universe, ix, out, a.days or 10, a.pre_hours,
-                                   a.live_hours)[1])
+                                   a.live_hours, minute=a.minute)[1])
     if a.cmd in ("all", "screen"):
         sections.append(run_screen(client, universe, ix, out, a.days or 14, a.markets,
                                    a.max_lag, a.include_same_event)[1])
